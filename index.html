@@ -543,6 +543,10 @@
   .wo-banner[hidden]{display:none;}
   .store-import{border:1.5px dashed #9CCB8E;background:#F6FBF2;}
 
+  .opening-card{border:1.5px solid #CFE6C4;background:linear-gradient(180deg,#F6FBF2,#fff);}
+  .opening-form{grid-template-columns:1fr 1fr 1fr auto !important;align-items:end;}
+  @media (max-width:760px){ .opening-form{grid-template-columns:1fr 1fr !important;} .opening-form .field:last-child{grid-column:1/-1;} .opening-form .field:last-child label{display:none;} }
+
 </style>
 </head>
 <body>
@@ -713,7 +717,7 @@
         <button class="btn secondary" id="importBackupBtn" type="button">⬆️ استيراد نسخة احتياطية</button>
         <input type="file" id="importBackupInput" accept="application/json" style="display:none;">
       </div>
-      <div class="danger-zone"><div><b>تفريغ فواتير المبيعات</b><p class="note">يحذف كل فواتير المبيعات ويبدأ الترقيم من 2601. المنتجات والأسعار والمشتريات والإيصالات تبقى كما هي. تُنزَّل نسخة احتياطية تلقائيًا قبل الحذف.</p></div><button class="btn danger" id="clearInvoicesBtn" type="button">🗑️ تفريغ كل فواتير المبيعات</button></div>
+      <div class="danger-zone"><div><b>تفريغ البيانات والبدء من جديد</b><p class="note">«تفريغ فواتير المبيعات» يحذف المبيعات فقط. «التصفير الكامل» يحذف المبيعات والمشتريات وإيصالات الاستلام وطلبات المتجر. في الحالتين يبدأ الترقيم من 2601، وتبقى المنتجات والأسعار والرصيد الافتتاحي، وتُنزَّل نسخة احتياطية تلقائيًا قبل الحذف.</p></div><div class="head-btns"><button class="btn danger" id="clearInvoicesBtn" type="button">🗑️ تفريغ فواتير المبيعات</button><button class="btn danger" id="clearAllBtn" type="button">⚠️ تصفير كامل (مبيعات + مشتريات + إيصالات + طلبات المتجر)</button></div></div>
       <p class="note" id="backupReminder" style="display:none;color:var(--danger);font-weight:600;margin-top:10px;"></p>
       <p class="note" id="backupStatusNote"></p>
 
@@ -984,6 +988,7 @@
         <div class="seg" id="woSeg"><button type="button" data-f="new" class="active">الجديدة <em>0</em></button><button type="button" data-f="done">المحوّلة <em>0</em></button><button type="button" data-f="rejected">المرفوضة <em>0</em></button></div>
       </div>
     </div>
+    <div style="display:flex;justify-content:flex-end;margin:-4px 0 10px;"><button class="btn ghost" type="button" id="woClearDone">🧹 مسح المحوّلة والمرفوضة</button></div>
     <div class="log-list" id="woList"><div class="card log-empty"><i>⏳</i>جاري التحميل…</div></div>
   </section>
 
@@ -1566,7 +1571,7 @@ async function nextCounter(key, localVal){
       const n = await db.runTransaction(async t=>{
         const d = await t.get(ref);
         const v = (d.exists && typeof d.data().value==='number') ? d.data().value : 0;
-        const nv = Math.max(v, localVal||0) + 1;
+        const nv = (d.exists && typeof d.data().value==='number') ? v + 1 : (localVal||0) + 1;   // server is the source of truth (so a reset on another device is respected)
         t.set(ref, { value: nv });
         return nv;
       });
@@ -2524,13 +2529,13 @@ function renderTreasuryBalances(){
   const bankReceipts = receipts.filter(r=>r.treasury==='bank').reduce((a,r)=>a+r.amount,0);
   const cashPurchases = purchases.filter(p=>p.treasury==='cash').reduce((a,p)=>a+p.total,0);
   const bankPurchases = purchases.filter(p=>p.treasury==='bank').reduce((a,p)=>a+p.total,0);
-  document.getElementById('cashTreasuryBalance').textContent = fmt(cashReceipts - cashPurchases);
-  document.getElementById('bankTreasuryBalance').textContent = fmt(bankReceipts - bankPurchases);
+  document.getElementById('cashTreasuryBalance').textContent = fmt((+OPENING.cash||0) + cashReceipts - cashPurchases);
+  document.getElementById('bankTreasuryBalance').textContent = fmt((+OPENING.bank||0) + bankReceipts - bankPurchases);
 
   const dashCashBalance = document.getElementById('dashCashBalance');
   if(dashCashBalance){
-    dashCashBalance.textContent = fmt(cashReceipts - cashPurchases);
-    document.getElementById('dashBankBalance').textContent = fmt(bankReceipts - bankPurchases);
+    dashCashBalance.textContent = fmt((+OPENING.cash||0) + cashReceipts - cashPurchases);
+    document.getElementById('dashBankBalance').textContent = fmt((+OPENING.bank||0) + bankReceipts - bankPurchases);
     document.getElementById('dashCashExpenses').textContent = fmt(cashPurchases);
     document.getElementById('dashBankExpenses').textContent = fmt(bankPurchases);
   }
@@ -2866,27 +2871,52 @@ function exportBackup(){
 }
 document.getElementById('exportBackupBtn').addEventListener('click', exportBackup);
 
-/* ---------------- clear all sales invoices (start fresh from 2601) ---------------- */
-document.getElementById('clearInvoicesBtn').addEventListener('click', async ()=>{
-  if(invoices.length===0){ showToast('لا توجد فواتير مبيعات لتفريغها'); return; }
-  const word = prompt(`سيتم حذف كل فواتير المبيعات (${invoices.length} فاتورة) نهائيًا، ويبدأ الترقيم من 2601.\nسيتم تنزيل نسخة احتياطية على جهازك أولًا.\n\nللتأكيد اكتب كلمة: تفريغ`);
+/* ---------------- reset: delete records straight from the server (does not depend on what this device has loaded) ---------------- */
+async function wipeCollection(key){
+  const name = COLL[key];
+  if(hasCloudStorage && name){
+    for(let round=0; round<50; round++){
+      const snap = await db.collection(name).limit(400).get();
+      if(snap.empty) break;
+      const batch = db.batch(); snap.docs.forEach(d=>batch.delete(d.ref)); await batch.commit();
+    }
+    synced[key] = new Map();
+  }
+  setLocal(key, []);
+}
+async function doReset(full){
+  const what = full ? 'كل فواتير المبيعات وكل المشتريات وكل إيصالات الاستلام وكل طلبات المتجر' : 'كل فواتير المبيعات';
+  const word = prompt(`سيتم حذف ${what} نهائيًا، ويبدأ ترقيم الفواتير من 2601.\nالمنتجات والأسعار والرصيد الافتتاحي لا تتأثر.\nسيتم تنزيل نسخة احتياطية على جهازك أولًا.\n\nللتأكيد اكتب كلمة: تفريغ`);
   if((word||'').trim()!=='تفريغ'){ showToast('تم الإلغاء'); return; }
   exportBackup();
-  const btn = document.getElementById('clearInvoicesBtn'); btn.disabled = true; btn.textContent = 'جاري التفريغ…';
+  const btns=[document.getElementById('clearInvoicesBtn'),document.getElementById('clearAllBtn')];
+  btns.forEach(b=>{ if(b){ b.disabled=true; } });
+  showToast('جاري التفريغ… لا تغلق الصفحة');
   try{
     BULK_SAVE = true;
-    invoices = [];
-    await saveData(KEYS.invoices, invoices);
-    await saveData(KEYS.sales, []);          // so old single-item sales are never converted back into invoices
-    invoiceCounter = 2600;
-    await saveData(KEYS.invoiceCounter, invoiceCounter);
+    await wipeCollection(KEYS.invoices); invoices = [];
+    await saveData(KEYS.sales, []);
+    invoiceCounter = 2600; await saveData(KEYS.invoiceCounter, invoiceCounter);
+    if(full){
+      await wipeCollection(KEYS.purchases); purchases = [];
+      await wipeCollection(KEYS.receipts); receipts = [];
+      purchaseInvoiceCounter = 2600; await saveData(KEYS.purchaseInvoiceCounter, purchaseInvoiceCounter);
+      receiptCounter = 0; await saveData(KEYS.receiptCounter, receiptCounter);
+      if(hasCloudStorage){ for(let r=0;r<50;r++){ const sn=await db.collection('webOrders').limit(400).get(); if(sn.empty) break; const bt=db.batch(); sn.docs.forEach(x=>bt.delete(x.ref)); await bt.commit(); } }
+    }
     if(typeof cancelEdit==='function') cancelEdit();
-    renderSales(); renderDashboard(); renderTreasuryBalances(); renderReceipts();
-    showToast('تم تفريغ فواتير المبيعات — الفاتورة القادمة رقم 2601');
+    const t=todayStr(); ['dashFrom','dashTo'].forEach(id=>{ const el=document.getElementById(id); if(el) el.value=t; });
+    renderSales(); renderPurchases(); renderReceipts(); renderTreasuryBalances(); renderDashboard();
+    showToast(full ? 'تم التصفير الكامل ✅ — الفاتورة القادمة رقم 2601' : 'تم تفريغ فواتير المبيعات ✅ — الفاتورة القادمة رقم 2601');
+  }catch(e){
+    console.error(e); showToast('تعذّر التفريغ: '+(e && e.code ? e.code : 'تحقق من الاتصال'));
   }finally{
-    BULK_SAVE = false; btn.disabled = false; btn.textContent = '🗑️ تفريغ كل فواتير المبيعات';
+    BULK_SAVE = false;
+    btns.forEach(b=>{ if(b) b.disabled=false; });
   }
-});
+}
+document.getElementById('clearInvoicesBtn').addEventListener('click', ()=>doReset(false));
+document.getElementById('clearAllBtn').addEventListener('click', ()=>doReset(true));
 
 
 document.getElementById('importBackupBtn').addEventListener('click', ()=>{
@@ -3052,6 +3082,7 @@ async function writeAutoBackupFile(){
 }
 
 /* ---------------- init ---------------- */
+let OPENING={cash:0,bank:0,date:''};
 let CATALOG_V2=false;
 const STORE_CAT={"sizes": ["250 مل كبس", "300 مل كبس", "330 مل كبس", "350 مل كبس", "250 مل غطاء ستيل", "250 مل دائرية", "250 مل بيضاوية", "250 مل مستطيلة", "1 لتر", "3 لتر", "6 لتر"], "sizeKey": {"c250": "250 مل كبس", "c300": "300 مل كبس", "c330": "330 مل كبس", "c350": "350 مل كبس", "bsteel": "250 مل غطاء ستيل", "bplastic": "250 مل دائرية", "bmilk": "250 مل بيضاوية", "bsquare": "250 مل مستطيلة", "l1": "1 لتر", "l3": "3 لتر", "l6": "6 لتر"}, "products": [{"name": "مانجا", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 25, "3 لتر": 65, "6 لتر": 120}}, {"name": "فراولة", "prices": {"250 مل كبس": 6, "300 مل كبس": 7, "330 مل كبس": 7, "350 مل كبس": 8, "250 مل غطاء ستيل": 6, "250 مل دائرية": 5, "250 مل بيضاوية": 5, "250 مل مستطيلة": 5, "1 لتر": 20, "3 لتر": 50, "6 لتر": 90}}, {"name": "ليمون نعناع", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 25, "3 لتر": 55, "6 لتر": 90}}, {"name": "برتقال", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 25, "3 لتر": 55, "6 لتر": 100}}, {"name": "كيوي", "prices": {"250 مل كبس": 10, "300 مل كبس": 12, "330 مل كبس": 12, "350 مل كبس": 14, "250 مل غطاء ستيل": 10, "250 مل دائرية": 9, "250 مل بيضاوية": 9, "250 مل مستطيلة": 9, "1 لتر": 45, "3 لتر": 150, "6 لتر": 290}}, {"name": "أناناس", "prices": {"250 مل كبس": 12, "300 مل كبس": 14, "330 مل كبس": 14, "350 مل كبس": 15, "250 مل غطاء ستيل": 12, "250 مل دائرية": 10, "250 مل بيضاوية": 10, "250 مل مستطيلة": 10, "1 لتر": 45, "3 لتر": 145, "6 لتر": 290}}, {"name": "توت", "prices": {"250 مل كبس": 10, "300 مل كبس": 12, "330 مل كبس": 14, "350 مل كبس": 15, "250 مل غطاء ستيل": 10, "250 مل دائرية": 8, "250 مل بيضاوية": 8, "250 مل مستطيلة": 8, "1 لتر": 30, "3 لتر": 90, "6 لتر": 180}}, {"name": "روزاطا", "prices": {"250 مل كبس": 8, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30, "3 لتر": 75, "6 لتر": 150}}, {"name": "جوافة سادة", "prices": {"250 مل كبس": 6, "300 مل كبس": 7, "330 مل كبس": 7, "350 مل كبس": 8, "250 مل غطاء ستيل": 6, "250 مل دائرية": 5, "250 مل بيضاوية": 5, "250 مل مستطيلة": 5, "1 لتر": 18, "3 لتر": 50, "6 لتر": 90}}, {"name": "جوافة بالحليب", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 22, "3 لتر": 55, "6 لتر": 100}}, {"name": "جوافة باللوز", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 8, "250 مل بيضاوية": 8, "250 مل مستطيلة": 8, "1 لتر": 25, "3 لتر": 65, "6 لتر": 120}}, {"name": "جوافة أحمر", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 22, "3 لتر": 55, "6 لتر": 100}}, {"name": "جوافة أخضر", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 22, "3 لتر": 55, "6 لتر": 100}}, {"name": "جوافة أزرق", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 22, "3 لتر": 55, "6 لتر": 100}}, {"name": "جوافة بنك", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 22, "3 لتر": 55, "6 لتر": 100}}, {"name": "جوافة موف", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 22, "3 لتر": 55, "6 لتر": 100}}, {"name": "طبقات جوافة أحمر", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة أخضر", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة أزرق", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة بنك", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة موف", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة فراولة", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة كيوي", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات جوافة مانجا", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "طبقات مانجا فراولة", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30}}, {"name": "سموذي جوافة", "prices": {"250 مل كبس": 8, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30, "3 لتر": 90, "6 لتر": 180}}, {"name": "سموذي فراولة", "prices": {"250 مل كبس": 8, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30, "3 لتر": 90, "6 لتر": 180}}, {"name": "سموذي مانجا", "prices": {"250 مل كبس": 8, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30, "3 لتر": 90, "6 لتر": 180}}, {"name": "سموذي فانيليا", "prices": {"250 مل كبس": 8, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 30, "3 لتر": 90, "6 لتر": 180}}, {"name": "فروبي فراولة", "prices": {"250 مل كبس": 7, "300 مل كبس": 8, "330 مل كبس": 8, "350 مل كبس": 9, "250 مل غطاء ستيل": 7, "250 مل دائرية": 6, "250 مل بيضاوية": 6, "250 مل مستطيلة": 6, "1 لتر": 20, "3 لتر": 50, "6 لتر": 95}}, {"name": "فروبي مانجا", "prices": {"250 مل كبس": 8, "300 مل كبس": 9, "330 مل كبس": 9, "350 مل كبس": 10, "250 مل غطاء ستيل": 8, "250 مل دائرية": 7, "250 مل بيضاوية": 7, "250 مل مستطيلة": 7, "1 لتر": 25, "3 لتر": 75, "6 لتر": 140}}, {"name": "موخيتو 1", "prices": {"250 مل كبس": 9, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 9}}, {"name": "موخيتو 2", "prices": {"250 مل كبس": 9, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 9}}, {"name": "موخيتو 3", "prices": {"250 مل كبس": 9, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 9}}, {"name": "موخيتو 4", "prices": {"250 مل كبس": 9, "300 مل كبس": 10, "330 مل كبس": 10, "350 مل كبس": 12, "250 مل غطاء ستيل": 9}}, {"name": "ميلك شيك بستاشيو", "prices": {"250 مل كبس": 12, "300 مل كبس": 14, "330 مل كبس": 14, "350 مل كبس": 15, "1 لتر": 50}}, {"name": "ميلك شيك لوتس", "prices": {"250 مل كبس": 12, "300 مل كبس": 14, "330 مل كبس": 14, "350 مل كبس": 15, "1 لتر": 50}}, {"name": "ميلك شيك قهوة", "prices": {"250 مل كبس": 12, "300 مل كبس": 14, "330 مل كبس": 14, "350 مل كبس": 15, "1 لتر": 50}}]};
 async function init(){
@@ -3761,12 +3792,13 @@ function renderWebOrders(){
       <div class="order-items">${items}</div>
       <div class="order-foot"><strong>${fmt(+o.total||0)} د.ل</strong>
         ${st==='new'?`<div class="row-acts"><button class="btn danger" type="button" data-wo-rej="${_esc(o.id)}">رفض</button><button class="btn" type="button" data-wo-conv="${_esc(o.id)}">🧾 تحويل إلى فاتورة</button></div>`
-          :st==='rejected'?`<button class="btn secondary" type="button" data-wo-back="${_esc(o.id)}">↩︎ إرجاع إلى الجديدة</button>`:''}
+          :`<div class="row-acts">${st==='rejected'?`<button class="btn secondary" type="button" data-wo-back="${_esc(o.id)}">↩︎ إرجاع</button>`:''}<button class="btn ghost" type="button" data-wo-del="${_esc(o.id)}">🗑️ حذف</button></div>`}
       </div></div>`;
   }).join('');
   box.querySelectorAll('[data-wo-conv]').forEach(b=>b.addEventListener('click',()=>convertWebOrder(b.dataset.woConv)));
   box.querySelectorAll('[data-wo-rej]').forEach(b=>b.addEventListener('click',async()=>{ if(!confirm('رفض هذا الطلب؟')) return; await db.collection('webOrders').doc(b.dataset.woRej).update({status:'rejected', rejectedAt:new Date()}); showToast('تم رفض الطلب'); }));
-  box.querySelectorAll('[data-wo-back]').forEach(b=>b.addEventListener('click',async()=>{ await db.collection('webOrders').doc(b.dataset.woBack).update({status:'new'}); }));
+  box.querySelectorAll('[data-wo-del]').forEach(b=>b.addEventListener('click',async()=>{ if(!confirm('حذف هذا الطلب من القائمة نهائيًا؟ (الفاتورة المرتبطة به لا تُحذف)')) return; await db.collection('webOrders').doc(b.dataset.woDel).delete(); showToast('تم حذف الطلب'); }));
+    box.querySelectorAll('[data-wo-back]').forEach(b=>b.addEventListener('click',async()=>{ await db.collection('webOrders').doc(b.dataset.woBack).update({status:'new'}); }));
 }
 async function convertWebOrder(id){
   const o=webOrders.find(x=>x.id===id); if(!o) return;
@@ -3820,6 +3852,60 @@ function startWebOrders(){
 (function(){
   document.querySelectorAll('#woSeg [data-f]').forEach(b=>b.addEventListener('click',()=>{ woFilter=b.dataset.f; renderWebOrders(); }));
   if(typeof subscribeRealtimeSync==='function'){ const _s=subscribeRealtimeSync; subscribeRealtimeSync=function(){ const r=_s.apply(this,arguments); try{ startWebOrders(); }catch(e){} return r; }; }
+})();
+
+/* ---------------- opening balances for the two treasuries ---------------- */
+const OPEN_KEY='juice-shop:opening';
+function applyOpening(v){
+  OPENING = (v && !Array.isArray(v) && typeof v==='object') ? {cash:+v.cash||0, bank:+v.bank||0, date:v.date||''} : {cash:0,bank:0,date:''};
+  const c=document.getElementById('opCash'), b=document.getElementById('opBank'), d=document.getElementById('opDate');
+  if(c && document.activeElement!==c) c.value = OPENING.cash || '';
+  if(b && document.activeElement!==b) b.value = OPENING.bank || '';
+  if(d && document.activeElement!==d) d.value = OPENING.date || '';
+  const n=document.getElementById('opNote');
+  if(n) n.textContent = (OPENING.cash||OPENING.bank) ? `الرصيد الافتتاحي المحفوظ: النقدي ${fmt(OPENING.cash)} — المصارف ${fmt(OPENING.bank)}${OPENING.date?' — بتاريخ '+OPENING.date:''}` : 'لم يُحدَّد رصيد افتتاحي بعد (يبدأ الرصيد من صفر).';
+  try{ renderTreasuryBalances(); }catch(e){}
+}
+(function(){
+  const panel=document.querySelector('[data-panel="treasury"]'); if(!panel) return;
+  const c=document.createElement('div'); c.className='card opening-card';
+  c.innerHTML=`<h2>🏁 الرصيد الافتتاحي للخزائن</h2>
+    <p class="note" style="margin-top:-6px;">المبلغ الموجود فعلًا في الصندوق وفي الحساب المصرفي يوم بدء العمل بالمنظومة. الرصيد = الافتتاحي + إيصالات الاستلام − المشتريات.</p>
+    <form class="grid-form opening-form" id="openingForm">
+      <div class="field"><label>💵 الرصيد الافتتاحي — النقدي</label><input type="number" step="0.01" id="opCash" placeholder="0.00" inputmode="decimal"></div>
+      <div class="field"><label>🏦 الرصيد الافتتاحي — المصارف</label><input type="number" step="0.01" id="opBank" placeholder="0.00" inputmode="decimal"></div>
+      <div class="field"><label>تاريخ الافتتاح</label><input type="date" id="opDate"></div>
+      <div class="field"><label>&nbsp;</label><button class="btn" type="submit">حفظ الرصيد الافتتاحي</button></div>
+    </form>
+    <p class="note" id="opNote" style="margin:8px 0 0;font-weight:700;"></p>`;
+  panel.insertBefore(c, panel.firstChild);
+  document.getElementById('openingForm').addEventListener('submit', async e=>{
+    e.preventDefault();
+    const v={cash:Math.round((parseFloat(document.getElementById('opCash').value)||0)*100)/100,
+             bank:Math.round((parseFloat(document.getElementById('opBank').value)||0)*100)/100,
+             date:document.getElementById('opDate').value||todayStr(), at:Date.now()};
+    await saveData(OPEN_KEY, v); applyOpening(v); renderDashboard();
+    showToast('تم حفظ الرصيد الافتتاحي ✅');
+  });
+  applyOpening(null);
+  // load + live sync
+  const _rs=subscribeRealtimeSync;
+  subscribeRealtimeSync=function(){
+    const r=_rs.apply(this,arguments);
+    loadData(OPEN_KEY).then(v=>{ applyOpening(v); renderDashboard(); }).catch(()=>{});
+    if(hasCloudStorage) db.collection('shopData').doc(OPEN_KEY).onSnapshot(d=>{ if(d.exists){ applyOpening(d.data().value); renderDashboard(); } },()=>{});
+    return r;
+  };
+})();
+
+(function(){ const b=document.getElementById('woClearDone'); if(!b) return;
+  b.addEventListener('click', async()=>{
+    const ids=webOrders.filter(o=>(o.status||'new')!=='new').map(o=>o.id);
+    if(!ids.length){ showToast('لا توجد طلبات محوّلة أو مرفوضة'); return; }
+    if(!confirm(`حذف ${ids.length} طلبًا (المحوّلة والمرفوضة) من القائمة؟ الفواتير لا تُحذف.`)) return;
+    for(let i=0;i<ids.length;i+=400){ const bt=db.batch(); ids.slice(i,i+400).forEach(id=>bt.delete(db.collection('webOrders').doc(id))); await bt.commit(); }
+    showToast('تم المسح ✅');
+  });
 })();
 
 </script>
